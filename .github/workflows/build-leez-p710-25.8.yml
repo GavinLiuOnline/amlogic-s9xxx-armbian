@@ -99,27 +99,40 @@ jobs:
       - name: Collect artifacts
         run: |
           set -euo pipefail
-          # GitHub 拒绝 >= 2 GiB 的 Release 资产，裸 .img 有 3.4 GiB，必须先压缩。
-          xz -T0 -6 -k -f "${IMAGE_PATH}"
+          limit=2147483648
+          # Armbian 在 Docker 内以 root 构建，输出的镜像属主也是 root。xz 复制属主
+          # 失败时只发 warning 并以退出码 2 结束，会被 set -e 误判为失败。
+          sudo chown -R "$(id -u):$(id -g)" "$(dirname "${IMAGE_PATH}")"
+          mkdir -p dist
+          status=0
+          xz -T0 -6 -k -f "${IMAGE_PATH}" || status=$?
+          if [ "${status}" -ne 0 ] && { [ "${status}" -ne 2 ] || [ ! -s "${IMAGE_PATH}.xz" ]; }; then
+            exit "${status}"
+          fi
           compressed="${IMAGE_PATH}.xz"
           size=$(stat -c %s "${compressed}")
-          if [ "${size}" -ge 2147483648 ]; then
-            echo "压缩后仍为 ${size} 字节，超过 Release 资产上限 2147483648，需要分卷" >&2
-            exit 1
+          if [ "${size}" -lt "${limit}" ]; then
+            mv "${compressed}" "dist/${IMAGE_NAME}.xz"
+            ( cd dist \
+              && sha256sum "${IMAGE_NAME}.xz" | tee "${IMAGE_NAME}.xz.sha256" )
+            echo "SPLIT_NOTE=" >> "$GITHUB_ENV"
+          else
+            # GitHub 拒绝 >= 2 GiB 的单个资产，按 1900 MiB 分卷发布。
+            split -b 1900M -d -a 2 "${compressed}" "dist/${IMAGE_NAME}.xz.part-"
+            rm -f "${compressed}"
+            ( cd dist \
+              && sha256sum ./*.xz.part-* | tee "${IMAGE_NAME}.xz.parts.sha256" )
+            echo "SPLIT_NOTE=（压缩包已分卷，合并：cat ${IMAGE_NAME}.xz.part-* > ${IMAGE_NAME}.xz）" >> "$GITHUB_ENV"
           fi
-          echo "COMPRESSED_PATH=${compressed}" >> "$GITHUB_ENV"
-          echo "COMPRESSED_NAME=$(basename "${compressed}")" >> "$GITHUB_ENV"
-          ( cd "$(dirname "${compressed}")" \
-            && sha256sum "$(basename "${compressed}")" | tee "$(basename "${compressed}").sha256" )
-          ls -lh "${IMAGE_PATH}" "${compressed}"
+          echo "COMPRESSED_NAME=${IMAGE_NAME}.xz" >> "$GITHUB_ENV"
+          df -h /
+          ls -lh dist
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: armbian-25.8-${{ env.RELEASE_TAG }}
-          path: |
-            ${{ env.COMPRESSED_PATH }}
-            ${{ env.COMPRESSED_PATH }}.sha256
+          path: dist/
           if-no-files-found: error
           retention-days: 30
 
@@ -132,7 +145,6 @@ jobs:
             - source: armbian/build `${{ env.BASE_TAG }}` (jammy, kernel `${{ env.BASE_KERNEL_TAG }}`)
             - board: leez-p710 (rockchip64, u-boot + idbloader)
             - image: `${{ env.COMPRESSED_NAME }}`（解压后 `${{ env.IMAGE_NAME }}`）
-          files: |
-            ${{ env.COMPRESSED_PATH }}
-            ${{ env.COMPRESSED_PATH }}.sha256
+            ${{ env.SPLIT_NOTE }}
+          files: dist/*
           fail_on_unmatched_files: true
