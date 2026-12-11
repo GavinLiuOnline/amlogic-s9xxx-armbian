@@ -99,17 +99,27 @@ jobs:
       - name: Collect artifacts
         run: |
           set -euo pipefail
-          sha256sum "${IMAGE_PATH}" | tee "${IMAGE_PATH}.sha256"
-
-
+          # GitHub 拒绝 >= 2 GiB 的 Release 资产，裸 .img 有 3.4 GiB，必须先压缩。
+          xz -T0 -6 -k -f "${IMAGE_PATH}"
+          compressed="${IMAGE_PATH}.xz"
+          size=$(stat -c %s "${compressed}")
+          if [ "${size}" -ge 2147483648 ]; then
+            echo "压缩后仍为 ${size} 字节，超过 Release 资产上限 2147483648，需要分卷" >&2
+            exit 1
+          fi
+          echo "COMPRESSED_PATH=${compressed}" >> "$GITHUB_ENV"
+          echo "COMPRESSED_NAME=$(basename "${compressed}")" >> "$GITHUB_ENV"
+          ( cd "$(dirname "${compressed}")" \
+            && sha256sum "$(basename "${compressed}")" | tee "$(basename "${compressed}").sha256" )
+          ls -lh "${IMAGE_PATH}" "${compressed}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: armbian-25.8-${{ env.RELEASE_TAG }}
           path: |
-            ${{ env.IMAGE_PATH }}
-            ${{ env.IMAGE_PATH }}.sha256
+            ${{ env.COMPRESSED_PATH }}
+            ${{ env.COMPRESSED_PATH }}.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -121,8 +131,8 @@ jobs:
           body: |
             - source: armbian/build `${{ env.BASE_TAG }}` (jammy, kernel `${{ env.BASE_KERNEL_TAG }}`)
             - board: leez-p710 (rockchip64, u-boot + idbloader)
-            - image: `${{ env.IMAGE_NAME }}`
+            - image: `${{ env.COMPRESSED_NAME }}`（解压后 `${{ env.IMAGE_NAME }}`）
           files: |
-            ${{ env.IMAGE_PATH }}
-            ${{ env.IMAGE_PATH }}.sha256
+            ${{ env.COMPRESSED_PATH }}
+            ${{ env.COMPRESSED_PATH }}.sha256
           fail_on_unmatched_files: true
