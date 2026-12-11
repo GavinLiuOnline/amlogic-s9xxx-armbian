@@ -80,32 +80,46 @@ jobs:
             KERNEL_CONFIGURE=no
           ls -lh output/images/
 
-      - name: Stage base image for rebuild
+      - name: Stage base image for merge
         run: |
           set -euo pipefail
           mkdir -p build/output/images
           base_img="$(ls -t "$RUNNER_TEMP"/armbian-build/output/images/*.img | head -1)"
           test -n "${base_img}"
+          echo "BASE_IMG=${base_img}" >> "$GITHUB_ENV"
           cp -f "${base_img}" \
             "build/output/images/Armbian_25.8.0-trunk_Odroidn2_jammy_current_6.12.40.img"
           ls -lh build/output/images/
 
-      - name: Rebuild image for Leez P710
+      - name: Merge base image into RK3399 disk image
         run: |
           set -euo pipefail
-          sudo ./rebuild -b leez -a false -k "${KERNEL_BRANCH}"
+          sudo ./tools/make-leez-image.sh \
+            -s "build/output/images/Armbian_25.8.0-trunk_Odroidn2_jammy_current_6.12.40.img" \
+            -k "${KERNEL_BRANCH}" \
+            -v 25.8.0 \
+            --keep-stage
           ls -lh build/output/images/
+
+      - name: Verify merged image layout
+        run: |
+          set -euo pipefail
+          img="$(ls -t build/output/images/*_leez_*.img | head -1)"
+          test -n "${img}"
+          parted -s "${img}" unit s print
+          python3 tools/verify-image-layout.py "${img}"
 
       - name: Collect artifacts
         run: |
           set -euo pipefail
-          mapfile -t images < <(find build/output/images -maxdepth 1 -name '*leez*.img' -printf '%T@ %p\n' \
+          mapfile -t images < <(find build/output/images -maxdepth 1 -name '*_leez_*.img' -printf '%T@ %p\n' \
             | sort -nr | cut -d' ' -f2-)
           test "${#images[@]}" -gt 0
           latest="${images[0]}"
           echo "LATEST_IMAGE=${latest}" >> "$GITHUB_ENV"
           sha256sum "${latest}" | tee "${latest}.sha256"
           echo "IMAGE_NAME=$(basename "${latest}")" >> "$GITHUB_ENV"
+
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

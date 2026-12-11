@@ -1,13 +1,24 @@
 #!/usr/bin/env bash
 #============================================================
-# 一键烧录 Armbian 镜像到 Leez P710（RK3399）eMMC
+# Leez P710（RK3399）烧录脚本：支持 只烧 Loader / 只烧镜像 / 两者同时
+#
+# Loader 与镜像的区别:
+#   Loader（MiniLoaderAll）只下载到设备 RAM 里运行，用来初始化 DDR 并建立
+#   USB 通信，不写入 eMMC，掉电即失效；
+#   镜像（整盘 .img）才会从 LBA 0 写入 eMMC，包含 GPT、idbloader、
+#   u-boot.itb、boot 分区与 rootfs。
 #
 # 用法:
-#   sudo ./tools/flash-leez-p710.sh -i <镜像.img> [选项]
+#   ./tools/flash-leez-p710.sh [选项]
+#
+# 模式（三选一，默认 all）:
+#       --loader-only    只下载 boot(Loader)，不写 eMMC
+#       --image-only     只写镜像，要求 loader 已经运行
+#       --all            先下 loader，再写镜像（默认）
 #
 # 选项:
-#   -i, --image FILE     要写入的整盘镜像（必填，需为解压后的 .img）
-#   -l, --loader FILE    指定 MiniLoaderAll（默认自动合成 rk3399_loader_v1.30.130.bin）
+#   -i, --image FILE     整盘镜像（all / image-only 模式必填）
+#   -l, --loader FILE    MiniLoaderAll（默认自动合成 rk3399_loader_v1.30.130.bin）
 #   -b, --backup-dir DIR 备份目录（默认 ./backups）
 #       --no-backup      跳过 eMMC 整盘备份
 #       --no-verify      跳过写入后的读回校验
@@ -30,6 +41,7 @@ LOADER_DIR="${CACHE_DIR}/loader"
 LOADER_NAME="rk3399_loader_v1.30.130.bin"
 RKBIN_BASE="https://raw.githubusercontent.com/rockchip-linux/rkbin/master"
 
+MODE="all"
 IMAGE=""
 LOADER=""
 BACKUP_DIR="${SCRIPT_DIR}/../backups"
@@ -42,7 +54,7 @@ warn()  { echo -e "\033[33m[ WARN ]\033[0m $*"; }
 error() { echo -e "\033[31m[ FAIL ]\033[0m $*" >&2; exit 1; }
 
 usage() {
-    sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 0
 }
 
@@ -51,6 +63,9 @@ while [[ $# -gt 0 ]]; do
         -i|--image)      IMAGE="$2"; shift 2 ;;
         -l|--loader)     LOADER="$2"; shift 2 ;;
         -b|--backup-dir) BACKUP_DIR="$2"; shift 2 ;;
+        --loader-only|--boot-only) MODE="loader"; shift ;;
+        --image-only)    MODE="image"; shift ;;
+        --all)           MODE="all"; shift ;;
         --no-backup)     DO_BACKUP="no"; shift ;;
         --no-verify)     DO_VERIFY="no"; shift ;;
         -y|--yes)        ASSUME_YES="yes"; shift ;;
@@ -59,9 +74,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-[[ -n "${IMAGE}" ]] || error "必须通过 -i 指定要写入的镜像"
-[[ -f "${IMAGE}" ]] || error "镜像不存在: ${IMAGE}"
-[[ "${IMAGE}" == *.img ]] || warn "文件扩展名不是 .img，请确认已解压: ${IMAGE}"
+if [[ "${MODE}" != "loader" ]]; then
+    [[ -n "${IMAGE}" ]] || error "${MODE} 模式必须通过 -i 指定镜像"
+    [[ -f "${IMAGE}" ]] || error "镜像不存在: ${IMAGE}"
+    [[ "${IMAGE}" == *.img ]] || warn "文件扩展名不是 .img，请确认已解压: ${IMAGE}"
+fi
 
 command -v curl >/dev/null 2>&1 || error "缺少 curl"
 command -v python3 >/dev/null 2>&1 || error "缺少 python3"
@@ -234,13 +251,28 @@ do_verify() {
 # 主流程
 #------------------------------------------------------------
 find_rkdeveloptool
-ensure_loader
-
 [[ "$(id -u)" -eq 0 ]] || warn "当前非 root，若设备访问被拒绝请使用 sudo 运行"
 
-wait_maskrom 120
-download_boot
-wait_loader_ready 60
+case "${MODE}" in
+    loader)
+        ensure_loader
+        wait_maskrom 120
+        download_boot
+        wait_loader_ready 60
+        info "Loader 已加载到设备 RAM，未写入 eMMC。掉电后失效。"
+        exit 0
+        ;;
+    image)
+        wait_loader_ready 10 || error "loader 未运行：请先执行 --loader-only，或改用 --all"
+        ;;
+    all)
+        ensure_loader
+        wait_maskrom 120
+        download_boot
+        wait_loader_ready 60
+        ;;
+esac
+
 read_total_sectors
 
 IMG_BYTES="$(stat -c%s "${IMAGE}")"

@@ -70,7 +70,33 @@ build/output/images/Armbian-unofficial_25.08.0-trunk_Odroidn2_jammy_current_6.12
 - 构建日志会打印 `Repeat build:` 一行完整命令，可据此复现。
 - 这一步耗时较长（交叉编译内核 + rootfs），CI 中通常需要 40~80 分钟。
 
-## 4. 生成 P710 镜像（rebuild）
+## 4. 合并成 RK3399 可烧录整盘镜像
+
+### 4.1 两种镜像的区别（实测）
+
+| 项目 | 26.11 官方镜像（RK3399） | 25.8 armbian/build 产物（Odroidn2） |
+|---|---|---|
+| 总扇区 | 7,225,344（3.45 GiB） | 8,364,032（4.0 GiB） |
+| 分区表 | GPT | MBR（msdos） |
+| 分区 | 2 个：boot `32768s` + rootfs `1081344s` | **仅 1 个 rootfs `8192s`** |
+| 扇区 64 | idbloader | 无 |
+| 扇区 16384 | u-boot.itb（FIT，魔数 `d00dfeed`） | 无 |
+
+结论：`armbian/build` 给 Odroidn2 出的是 Amlogic 布局（单分区，bootloader 不在镜像头），**不能直接烧到 P710**；必须用 `rebuild` 合并成"GPT + idbloader@64 + u-boot.itb@16384 + boot@32768 + rootfs"的整盘镜像（与 26.11 结构一致）。
+
+### 4.2 一键合并（推荐）
+
+```bash
+cd ~/projects/rk3399/amlogic-s9xxx-armbian
+sudo ./tools/make-leez-image.sh \
+  -s ~/projects/rk3399/armbian-build-25.8/output/images/Armbian-unofficial_25.08.0-trunk_Odroidn2_jammy_current_6.12.40.img \
+  -k 5.15.y -v 25.8.0
+```
+
+脚本会：改名放入 `build/output/images/` → 调用 `rebuild -b leez -a false -k 5.15.y` → 校验 GPT、boot 分区起始 `32768`、扇区 16384 的 FIT 魔数 → 输出 sha256 与烧录命令。宿主没有 sudo 时可加 `--docker`，在 privileged 容器内执行同一流程。
+
+### 4.3 手工合并（与脚本等价）
+
 
 把基础镜像放进本仓库的 `build/output/images/`，并改成 `rebuild` 能识别的名字（`rebuild` 只匹配 `*-trunk_*.img`，并从文件名提取版本号作为输出镜像版本）：
 
@@ -139,16 +165,31 @@ build/output/images/Armbian_25.8.0_rockchip_leez_jammy_<kernel>_<os_type>_<date>
 
 `tools/flash-leez-p710.sh` 会自动下载上述组件并缓存到 `tools/.cache/loader/`，无需手工合成。
 
-### 5.3 一键烧录
+### 5.3 三种烧录模式
+
+Loader 只存在于设备 RAM（DDR 初始化 + USB 通信），不写 eMMC，掉电失效；镜像是整盘数据，会从 LBA 0 覆盖 eMMC。
 
 ```bash
 cd ~/projects/rk3399/amlogic-s9xxx-armbian
 
-# 先备份eMMC（默认行为），再写入；-y 跳过交互确认
-sudo ./tools/flash-leez-p710.sh -i build/output/images/Armbian_25.8.0_rockchip_leez_jammy_5.15.227-ophub_2026.12.11.img -y
+# 只烧 Loader：进 maskrom 后下载 boot，不写盘
+sudo ./tools/flash-leez-p710.sh --loader-only
+
+# 只烧镜像：要求 loader 已经在运行（例如上一步刚做完），只做 wl 写入
+sudo ./tools/flash-leez-p710.sh --image-only -i build/output/images/Armbian_25.8.0_rockchip_leez_jammy_5.15.227-ophub_2026.12.11.img -y
+
+# 同时烧：先下 loader，再写镜像（默认模式）
+sudo ./tools/flash-leez-p710.sh --all -i build/output/images/Armbian_25.8.0_rockchip_leez_jammy_5.15.227-ophub_2026.12.11.img -y
 ```
 
-脚本行为：设备检测 → 下载 loader → `db` → 确认 loader 已运行 → 容量校验 → 整盘备份（默认） → `wl 0` 写入 → 读回前 64 MiB 校验 → `rd` 重启。
+各模式流程：
+
+| 模式 | 流程 |
+|---|---|
+| `--loader-only` | 检测 Maskrom → 合成/复用 loader → `db` → `rcb` 确认就绪 |
+| `--image-only` | `rcb` 确认 loader 运行 → GPT 容量校验 → 备份（默认）→ `wl 0` → 读回 64 MiB 校验 → `rd` |
+| `--all` | 以上两步合并执行 |
+
 
 ### 5.4 手工步骤（与脚本等价）
 
@@ -206,9 +247,10 @@ PY
   1. 释放 runner 磁盘空间；
   2. 拉取 `armbian/build` 指定 tag，Docker 内构建 jammy 基础镜像；
   3. 把基础镜像重命名放入 `build/output/images/`；
-  4. `sudo ./rebuild -b leez -a false -k <kernel_branch>`；
-  5. 上传镜像与 sha 作为 artifact，并以 `p710-<日期>` 为 tag 发布 Release。
-- 稳定性措施：固定 armbian/build tag、固定基础内核 tag、固定 `-k` 主线、`concurrency` 防止并发覆盖、`timeout-minutes` 防止僵尸任务。
+  4. 调用 `tools/make-leez-image.sh` 完成合并（内部执行 `rebuild -b leez -a false -k <kernel_branch>`）；
+  5. 校验产物布局：GPT、boot 分区起始 `32768`、扇区 16384 为 `u-boot.itb`（`d00dfeed`），不通过则任务失败；
+  6. 上传镜像与 sha 作为 artifact，并以 `p710-<日期时间>` 为 tag 发布 Release。
+- 稳定性措施：固定 armbian/build tag、固定基础内核 tag、固定 `-k` 主线、产物布局断言、`concurrency` 防止并发覆盖、`timeout-minutes` 防止僵尸任务。
 - 由于构建耗时较长，建议只在需要时手动触发，或每月定时一次，而非每次 push。
 
 ## 7. 备份与恢复
