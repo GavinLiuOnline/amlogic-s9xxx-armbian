@@ -32,7 +32,7 @@ git clone --depth 1 --branch v25.8.0-trunk.460 https://github.com/armbian/build.
 cd build
 
 ./compile.sh build \
-  BOARD=odroidn2 \
+  BOARD=leez-p710 \
   BRANCH=current \
   RELEASE=jammy \
   BUILD_DESKTOP=no \
@@ -46,8 +46,8 @@ cd build
 
 参数说明：
 
-- `BOARD=odroidn2`：选一个 RK3399 通用板作为基底，`rebuild` 之后会把 bootloader、dtb、内核全部替换成 P710 的，基底板型不影响最终产物。
-- `BRANCH=current`：25.8 时期 RK3399 的 current 分支是 6.12.y。
+- `BOARD=leez-p710`：`v25.8.0-trunk.460` 自带 `config/boards/leez-p710.csc`（`BOOTCONFIG=leez-rk3399_defconfig`、`BOOT_FDT_FILE=rockchip/rk3399-leez-p710.dtb`、`BOARDFAMILY=rockchip64`）。**必须用这个板名**，不要用 `odroidn2` 之类的替代板，否则镜像型号错误。
+- `BRANCH=current`：25.8 时期 rockchip64 的 current 分支是 6.12.y。
 - `KERNELBRANCH=tag:v6.12.40`：**必须固定**。不固定时 `current` 会解析到今天最新的 6.12.121，而 `v25.8.0-trunk.460` 的内核补丁是针对 2025-08 的 6.12.x 写的，实测会报：
 
   ```
@@ -61,7 +61,7 @@ cd build
 构建完成后产物位于：
 
 ```
-build/output/images/Armbian-unofficial_25.08.0-trunk_Odroidn2_jammy_current_6.12.40.img
+build/output/images/Armbian-unofficial_25.08.0-trunk_Leez-p710_jammy_current_6.12.40.img
 ```
 
 注意：
@@ -69,31 +69,42 @@ build/output/images/Armbian-unofficial_25.08.0-trunk_Odroidn2_jammy_current_6.12
 - 文件名里的 `25.08.0` 与内部 `/etc/armbian-release` 的 `VERSION` 一致，是 `25.08.0-trunk`，与 `25.8.0` 等价。
 - 构建日志会打印 `Repeat build:` 一行完整命令，可据此复现。
 - 这一步耗时较长（交叉编译内核 + rootfs），CI 中通常需要 40~80 分钟。
+- 宿主语言不是 `C`/`C.UTF-8` 时（例如 `zh_CN.UTF-8`），`enable_extension` 里的 `sort|comm` 会因排序规则不一致报 `comm: input is not in sorted order` 并失败，必须用 `LC_ALL=C LANG=C` 运行。
+- 跨架构构建需要宿主内核注册 arm64 binfmt，否则会卡在 `arch-test arm64`：
 
-## 4. 合并成 RK3399 可烧录整盘镜像
+  ```bash
+  docker run --privileged --rm tonistiigi/binfmt --install arm64
+  ```
 
-### 4.1 两种镜像的区别（实测）
+## 4. 镜像结构对比与可烧录性
 
-| 项目 | 26.11 官方镜像（RK3399） | 25.8 armbian/build 产物（Odroidn2） |
-|---|---|---|
-| 总扇区 | 7,225,344（3.45 GiB） | 8,364,032（4.0 GiB） |
-| 分区表 | GPT | MBR（msdos） |
-| 分区 | 2 个：boot `32768s` + rootfs `1081344s` | **仅 1 个 rootfs `8192s`** |
-| 扇区 64 | idbloader | 无 |
-| 扇区 16384 | u-boot.itb（FIT，魔数 `d00dfeed`） | 无 |
+### 4.1 三种镜像实测对比
 
-结论：`armbian/build` 给 Odroidn2 出的是 Amlogic 布局（单分区，bootloader 不在镜像头），**不能直接烧到 P710**；必须用 `rebuild` 合并成"GPT + idbloader@64 + u-boot.itb@16384 + boot@32768 + rootfs"的整盘镜像（与 26.11 结构一致）。
+| 项目 | 26.11 ophub 镜像 | 25.8 armbian/build（Odroidn2，错误基底） | 25.8 armbian/build（Leez-p710，正确） |
+|---|---|---|---|
+| 大小 | 3.45 GiB | 3.99 GiB | 4.01 GiB |
+| 分区表 | GPT | MBR | MBR |
+| 分区 | boot@32768 + rootfs@1081344 | 仅 rootfs@8192 | 仅 rootfs@32768（`/boot` 在 rootfs 内） |
+| 扇区 64 | idbloader | 无（Amlogic 头） | idbloader ✔ |
+| 扇区 16384 | u-boot.itb（`d00dfeed`） | 无 | u-boot.itb（`d00dfeed`）✔ |
+| 可直接烧录 | 是 | 否 | 是 |
 
-### 4.2 一键合并（推荐）
+结论：
+
+- `BOARD=odroidn2` 产出的是 Amlogic 布局（单分区、镜像头无 RK3399 bootloader），**不能烧到 P710**，这也是"版本对、型号错"的根源；
+- `BOARD=leez-p710` 产出的是原生 RK3399 整盘镜像：MBR + rootfs@32768 + idbloader@64 + u-boot.itb@16384，boot 文件在 rootfs 的 `/boot` 内，**可直接烧录**；
+- ophub `rebuild` 会把 boot 拆成独立分区（GPT + boot@32768 + rootfs），同样可直接烧录；两种布局都通过 `tools/verify-image-layout.py` 校验。
+
+### 4.2 可选：把外来基础镜像合并为 ophub 布局
+
+只有当你手上是"别的板型/别的来源"的基础镜像时才需要；正常构建 leez-p710 不需要这一步。
 
 ```bash
 cd ~/projects/rk3399/amlogic-s9xxx-armbian
-sudo ./tools/make-leez-image.sh \
-  -s ~/projects/rk3399/armbian-build-25.8/output/images/Armbian-unofficial_25.08.0-trunk_Odroidn2_jammy_current_6.12.40.img \
-  -k 5.15.y -v 25.8.0
+sudo ./tools/make-leez-image.sh -s <基础镜像.img> -k 5.15.y -v 25.8.0
 ```
 
-脚本会：改名放入 `build/output/images/` → 调用 `rebuild -b leez -a false -k 5.15.y` → 校验 GPT、boot 分区起始 `32768`、扇区 16384 的 FIT 魔数 → 输出 sha256 与烧录命令。宿主没有 sudo 时可加 `--docker`，在 privileged 容器内执行同一流程。
+脚本会：改名放入 `build/output/images/` → 调用 `rebuild -b leez -a false -k 5.15.y` → 用 `verify-image-layout.py` 校验 → 输出 sha256 与烧录命令。宿主没有 sudo 时可加 `--docker`，在 privileged 容器内执行同一流程。
 
 ### 4.3 手工合并（与脚本等价）
 
@@ -242,16 +253,15 @@ PY
 工作流：`.github/workflows/build-leez-p710-25.8.yml`
 
 - 触发：`workflow_dispatch` 手动触发；可选 `schedule` 定期构建。
-- 可调输入：`base_tag`（armbian/build tag）、`base_kernel_tag`（基础镜像内核）、`kernel_branch`（P710 内核主线）。
+- 可调输入：`base_tag`（armbian/build tag）、`base_kernel_tag`（内核 tag）。
 - 步骤：
-  1. 释放 runner 磁盘空间；
-  2. 拉取 `armbian/build` 指定 tag，Docker 内构建 jammy 基础镜像；
-  3. 把基础镜像重命名放入 `build/output/images/`；
-  4. 调用 `tools/make-leez-image.sh` 完成合并（内部执行 `rebuild -b leez -a false -k <kernel_branch>`）；
-  5. 校验产物布局：GPT、boot 分区起始 `32768`、扇区 16384 为 `u-boot.itb`（`d00dfeed`），不通过则任务失败；
-  6. 上传镜像与 sha 作为 artifact，并以 `p710-<日期时间>` 为 tag 发布 Release。
-- 稳定性措施：固定 armbian/build tag、固定基础内核 tag、固定 `-k` 主线、产物布局断言、`concurrency` 防止并发覆盖、`timeout-minutes` 防止僵尸任务。
-- 由于构建耗时较长，建议只在需要时手动触发，或每月定时一次，而非每次 push。
+  1. 释放 runner 磁盘空间，注册 arm64 binfmt；
+  2. 拉取 `armbian/build` 指定 tag，`LC_ALL=C` 下以 `BOARD=leez-p710` 直接构建 jammy 镜像（不再使用 odroidn2 基底）；
+  3. 校验产物：GPT/MBR 任一布局但分区起始必须为 `32768`、扇区 64 有 idbloader、扇区 16384 为 `u-boot.itb`（`d00dfeed`）；
+  4. 校验板型：文件名含 `Leez`，镜像内含 `rk3399-leez-p710`；
+  5. 上传镜像与 sha 作为 artifact，并以 `p710-<日期时间>` 为 tag 发布 Release。
+- 稳定性措施：固定 armbian/build tag、固定内核 tag、布局与板型断言、`concurrency` 防止并发覆盖、`timeout-minutes` 防止僵尸任务。
+- 由于构建耗时较长（本地实测约 29 分钟），建议只在需要时手动触发，或每月定时一次，而非每次 push。
 
 ## 7. 备份与恢复
 
@@ -275,5 +285,6 @@ rkdeveloptool rd
 |---|---|
 | eMMC | SAMSUNG，14910 MB，总扇区 30,535,680（14.56 GiB） |
 | loader | `rk3399_loader_v1.30.130.bin`，454,990 字节 |
-| 25.8 基础镜像 | `Armbian-unofficial_25.08.0-trunk_Odroidn2_jammy_current_6.12.40.img`，4.0 GB |
+| 25.8 最终镜像（Leez-p710） | `Armbian-unofficial_25.08.0-trunk_Leez-p710_jammy_current_6.12.40.img`，4.01 GiB，sha256 `f6e39c9fbfeb897a2262daa006c2d9af222564c8e3942104f110612dcc521880` |
+| 构建耗时 | 本机 Docker 内约 29 分钟 |
 | 已实测烧录镜像 | `Armbian_26.11.0_rockchip_leez_resolute_6.18.66_server_2026.12.01.img`，3.45 GiB，前 64 MiB 校验通过 |

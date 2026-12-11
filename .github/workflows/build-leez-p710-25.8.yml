@@ -8,13 +8,9 @@ on:
         required: false
         default: "v25.8.0-trunk.460"
       base_kernel_tag:
-        description: "基础镜像内核 tag（必须与 base_tag 同期）"
+        description: "内核 tag（必须与 base_tag 同期）"
         required: false
         default: "tag:v6.12.40"
-      kernel_branch:
-        description: "P710 使用的内核主线"
-        required: false
-        default: "5.15.y"
   schedule:
     # 每月 1 日 18:00 UTC 定期构建，保持镜像可用
     - cron: "0 18 1 * *"
@@ -29,7 +25,6 @@ concurrency:
 env:
   IN_BASE_TAG: ${{ github.event.inputs.base_tag }}
   IN_BASE_KERNEL_TAG: ${{ github.event.inputs.base_kernel_tag }}
-  IN_KERNEL_BRANCH: ${{ github.event.inputs.kernel_branch }}
 
 jobs:
   build:
@@ -42,7 +37,6 @@ jobs:
         run: |
           echo "BASE_TAG=${IN_BASE_TAG:-v25.8.0-trunk.460}" >> "$GITHUB_ENV"
           echo "BASE_KERNEL_TAG=${IN_BASE_KERNEL_TAG:-tag:v6.12.40}" >> "$GITHUB_ENV"
-          echo "KERNEL_BRANCH=${IN_KERNEL_BRANCH:-5.15.y}" >> "$GITHUB_ENV"
           echo "RELEASE_TAG=p710-$(date +%Y%m%d-%H%M)" >> "$GITHUB_ENV"
 
       - name: Free disk space
@@ -51,6 +45,9 @@ jobs:
                       /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
           sudo docker image prune -af || true
           df -h /
+
+      - name: Enable arm64 binfmt
+        run: docker run --privileged --rm tonistiigi/binfmt --install arm64
 
       - name: Checkout
         uses: actions/checkout@v4
@@ -63,12 +60,16 @@ jobs:
           cat "$RUNNER_TEMP/armbian-build/VERSION"
           git -C "$RUNNER_TEMP/armbian-build" describe --tags
 
-      - name: Build 25.8 jammy base image
+      - name: Build 25.8 jammy image for Leez P710
         working-directory: ${{ runner.temp }}/armbian-build
+        env:
+          LC_ALL: C
+          LANG: C
         run: |
           set -euo pipefail
+          test -f config/boards/leez-p710.csc
           ./compile.sh build \
-            BOARD=odroidn2 \
+            BOARD=leez-p710 \
             BRANCH=current \
             RELEASE=jammy \
             BUILD_DESKTOP=no \
@@ -80,45 +81,26 @@ jobs:
             KERNEL_CONFIGURE=no
           ls -lh output/images/
 
-      - name: Stage base image for merge
+      - name: Verify image layout and board identity
         run: |
           set -euo pipefail
-          mkdir -p build/output/images
-          base_img="$(ls -t "$RUNNER_TEMP"/armbian-build/output/images/*.img | head -1)"
-          test -n "${base_img}"
-          echo "BASE_IMG=${base_img}" >> "$GITHUB_ENV"
-          cp -f "${base_img}" \
-            "build/output/images/Armbian_25.8.0-trunk_Odroidn2_jammy_current_6.12.40.img"
-          ls -lh build/output/images/
-
-      - name: Merge base image into RK3399 disk image
-        run: |
-          set -euo pipefail
-          sudo ./tools/make-leez-image.sh \
-            -s "build/output/images/Armbian_25.8.0-trunk_Odroidn2_jammy_current_6.12.40.img" \
-            -k "${KERNEL_BRANCH}" \
-            -v 25.8.0 \
-            --keep-stage
-          ls -lh build/output/images/
-
-      - name: Verify merged image layout
-        run: |
-          set -euo pipefail
-          img="$(ls -t build/output/images/*_leez_*.img | head -1)"
+          img="$(ls -t "$RUNNER_TEMP"/armbian-build/output/images/*.img | head -1)"
           test -n "${img}"
+          echo "IMAGE_PATH=${img}" >> "$GITHUB_ENV"
+          echo "IMAGE_NAME=$(basename "${img}")" >> "$GITHUB_ENV"
           parted -s "${img}" unit s print
           python3 tools/verify-image-layout.py "${img}"
+          grep -aq 'rk3399-leez-p710' "${img}" || { echo "板型信息缺失: rk3399-leez-p710"; exit 1; }
+          case "$(basename "${img}")" in
+            *Leez*|*leez*) ;;
+            *) echo "镜像文件名不含板型: $(basename "${img}")"; exit 1 ;;
+          esac
 
       - name: Collect artifacts
         run: |
           set -euo pipefail
-          mapfile -t images < <(find build/output/images -maxdepth 1 -name '*_leez_*.img' -printf '%T@ %p\n' \
-            | sort -nr | cut -d' ' -f2-)
-          test "${#images[@]}" -gt 0
-          latest="${images[0]}"
-          echo "LATEST_IMAGE=${latest}" >> "$GITHUB_ENV"
-          sha256sum "${latest}" | tee "${latest}.sha256"
-          echo "IMAGE_NAME=$(basename "${latest}")" >> "$GITHUB_ENV"
+          sha256sum "${IMAGE_PATH}" | tee "${IMAGE_PATH}.sha256"
+
 
 
       - name: Upload artifact
@@ -126,8 +108,8 @@ jobs:
         with:
           name: armbian-25.8-${{ env.RELEASE_TAG }}
           path: |
-            ${{ env.LATEST_IMAGE }}
-            ${{ env.LATEST_IMAGE }}.sha256
+            ${{ env.IMAGE_PATH }}
+            ${{ env.IMAGE_PATH }}.sha256
           if-no-files-found: error
           retention-days: 30
 
@@ -137,10 +119,10 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           name: "Leez P710 Armbian 25.8 jammy (${{ env.RELEASE_TAG }})"
           body: |
-            - base: armbian/build `${{ env.BASE_TAG }}` (jammy, kernel `${{ env.BASE_KERNEL_TAG }}`)
-            - target: Leez P710 (rockchip), kernel `${{ env.KERNEL_BRANCH }}`
+            - source: armbian/build `${{ env.BASE_TAG }}` (jammy, kernel `${{ env.BASE_KERNEL_TAG }}`)
+            - board: leez-p710 (rockchip64, u-boot + idbloader)
             - image: `${{ env.IMAGE_NAME }}`
           files: |
-            ${{ env.LATEST_IMAGE }}
-            ${{ env.LATEST_IMAGE }}.sha256
+            ${{ env.IMAGE_PATH }}
+            ${{ env.IMAGE_PATH }}.sha256
           fail_on_unmatched_files: true

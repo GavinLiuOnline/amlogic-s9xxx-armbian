@@ -10,3 +10,5 @@
 npm-debug.log*
 /tools/.cache
 /backups
+/Armbian_*.img
+/Armbian_*.img.sha
