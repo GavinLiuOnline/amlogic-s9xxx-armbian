@@ -1,0 +1,128 @@
+name: Build Armbian 25.8 Jammy for Leez P710
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_tag:
+        description: "armbian/build 源码 tag"
+        required: false
+        default: "v25.8.0-trunk.460"
+      base_kernel_tag:
+        description: "内核 tag（必须与 base_tag 同期）"
+        required: false
+        default: "tag:v6.12.40"
+  schedule:
+    # 每月 1 日 18:00 UTC 定期构建，保持镜像可用
+    - cron: "0 18 1 * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-leez-p710-25.8
+  cancel-in-progress: false
+
+env:
+  IN_BASE_TAG: ${{ github.event.inputs.base_tag }}
+  IN_BASE_KERNEL_TAG: ${{ github.event.inputs.base_kernel_tag }}
+
+jobs:
+  build:
+    name: Build 25.8 jammy (leez)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 420
+
+    steps:
+      - name: Resolve build parameters
+        run: |
+          echo "BASE_TAG=${IN_BASE_TAG:-v25.8.0-trunk.460}" >> "$GITHUB_ENV"
+          echo "BASE_KERNEL_TAG=${IN_BASE_KERNEL_TAG:-tag:v6.12.40}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=p710-$(date +%Y%m%d-%H%M)" >> "$GITHUB_ENV"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: Enable arm64 binfmt
+        run: docker run --privileged --rm tonistiigi/binfmt --install arm64
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout armbian/build
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${BASE_TAG}" \
+            https://github.com/armbian/build.git "$RUNNER_TEMP/armbian-build"
+          cat "$RUNNER_TEMP/armbian-build/VERSION"
+          git -C "$RUNNER_TEMP/armbian-build" describe --tags
+
+      - name: Build 25.8 jammy image for Leez P710
+        working-directory: ${{ runner.temp }}/armbian-build
+        env:
+          LC_ALL: C
+          LANG: C
+        run: |
+          set -euo pipefail
+          test -f config/boards/leez-p710.csc
+          ./compile.sh build \
+            BOARD=leez-p710 \
+            BRANCH=current \
+            RELEASE=jammy \
+            BUILD_DESKTOP=no \
+            BUILD_MINIMAL=no \
+            BUILD_ONLY=default \
+            COMPRESS_OUTPUTIMAGE=sha \
+            EXPERT=yes \
+            KERNELBRANCH="${BASE_KERNEL_TAG}" \
+            KERNEL_CONFIGURE=no
+          ls -lh output/images/
+
+      - name: Verify image layout and board identity
+        run: |
+          set -euo pipefail
+          img="$(ls -t "$RUNNER_TEMP"/armbian-build/output/images/*.img | head -1)"
+          test -n "${img}"
+          echo "IMAGE_PATH=${img}" >> "$GITHUB_ENV"
+          echo "IMAGE_NAME=$(basename "${img}")" >> "$GITHUB_ENV"
+          parted -s "${img}" unit s print
+          python3 tools/verify-image-layout.py "${img}"
+          grep -aq 'rk3399-leez-p710' "${img}" || { echo "板型信息缺失: rk3399-leez-p710"; exit 1; }
+          case "$(basename "${img}")" in
+            *Leez*|*leez*) ;;
+            *) echo "镜像文件名不含板型: $(basename "${img}")"; exit 1 ;;
+          esac
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          sha256sum "${IMAGE_PATH}" | tee "${IMAGE_PATH}.sha256"
+
+
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: armbian-25.8-${{ env.RELEASE_TAG }}
+          path: |
+            ${{ env.IMAGE_PATH }}
+            ${{ env.IMAGE_PATH }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "Leez P710 Armbian 25.8 jammy (${{ env.RELEASE_TAG }})"
+          body: |
+            - source: armbian/build `${{ env.BASE_TAG }}` (jammy, kernel `${{ env.BASE_KERNEL_TAG }}`)
+            - board: leez-p710 (rockchip64, u-boot + idbloader)
+            - image: `${{ env.IMAGE_NAME }}`
+          files: |
+            ${{ env.IMAGE_PATH }}
+            ${{ env.IMAGE_PATH }}.sha256
+          fail_on_unmatched_files: true
